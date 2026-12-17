@@ -4,6 +4,10 @@
     {
       "path": "/api/cron/check-thresholds",
       "schedule": "*/15 * * * *"
+    },
+    {
+      "path": "/api/health",
+      "schedule": "0 6 */3 * *"
     }
   ],
   "functions": {

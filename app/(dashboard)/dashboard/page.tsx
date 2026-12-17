@@ -3,6 +3,7 @@ import { redirect } from "next/navigation";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { distinctLines, recentInspections, summaryStats } from "@/lib/analytics";
+import { withDbRetry } from "@/lib/db-retry";
 import { usageFor } from "@/lib/usage";
 import { effectiveTier } from "@/lib/plans";
 import { publicModelUrl } from "@/lib/inference/model-source";
@@ -21,13 +22,18 @@ export default async function DashboardPage() {
 
   const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
 
-  const [organization, stats, items, usage, lines] = await Promise.all([
-    prisma.organization.findUniqueOrThrow({ where: { id: organizationId } }),
-    summaryStats(organizationId, since),
-    recentInspections(organizationId, { limit: 40 }),
-    usageFor(organizationId),
-    distinctLines(organizationId),
-  ]);
+  // Ride out a transient DB blip (cold Supabase connection, pooler hiccup)
+  // before surfacing anything; a hard failure falls through to the dashboard
+  // error boundary rather than white-screening.
+  const [organization, stats, items, usage, lines] = await withDbRetry(() =>
+    Promise.all([
+      prisma.organization.findUniqueOrThrow({ where: { id: organizationId } }),
+      summaryStats(organizationId, since),
+      recentInspections(organizationId, { limit: 40 }),
+      usageFor(organizationId),
+      distinctLines(organizationId),
+    ]),
+  );
 
   const tier = effectiveTier(organization);
 
