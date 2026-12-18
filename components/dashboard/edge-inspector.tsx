@@ -10,6 +10,7 @@ import {
   Maximize2,
   Minimize2,
   Aperture,
+  RotateCcw,
   Scan,
   ShieldCheck,
   Shrink,
@@ -29,6 +30,7 @@ import {
 } from "@/components/ui/glass";
 import {
   edgeBackend,
+  edgeEngineNeedsReload,
   loadWebSession,
   runWebInference,
 } from "@/lib/inference/onnx-web";
@@ -145,6 +147,10 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
 
   const [status, setStatus] = useState<Status>("idle");
   const [error, setError] = useState<string | null>(null);
+  // Set when the engine wedges past recovery (ORT single-init consumed, or the
+  // inference loop failed on every frame): the UI swaps Start for a one-click
+  // page reload, the only clean recovery ORT allows.
+  const [needsReload, setNeedsReload] = useState(false);
   const [detections, setDetections] = useState<Detection[]>([]);
   const [latency, setLatency] = useState(0);
   const [fps, setFps] = useState(0);
@@ -692,6 +698,7 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
       return;
     }
     setError(null);
+    setNeedsReload(false);
     setStatus("loading");
 
     try {
@@ -757,6 +764,7 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
       let frames = 0;
       let windowStart = performance.now();
       let lastInferenceMs = 0;
+      let consecutiveErrors = 0;
 
       const loop = async () => {
         if (!runningRef.current) return;
@@ -778,6 +786,9 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
                 suitability: { maxColourfulness: colourLimitRef.current },
               },
             );
+            // A frame came back — the session is alive. Clear the fatal-error
+            // streak so a single bad frame never counts toward teardown.
+            consecutiveErrors = 0;
 
             // Stop() can land while this inference call is in flight — it
             // clears the overlay and releases the camera, but this promise
@@ -846,6 +857,30 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
             }
           } catch (err) {
             console.error("Edge inference failed:", err);
+            consecutiveErrors += 1;
+            /*
+             * One bad frame is normal. A session that throws on every frame is
+             * wedged — a lost WebGPU device, corrupted WASM memory — and the
+             * old code swallowed it forever, leaving a frozen "running" screen
+             * that no amount of waiting recovered. After a sustained streak,
+             * tear down and tell the operator, with a reload as the only clean
+             * recovery ORT's single-init runtime allows.
+             */
+            if (consecutiveErrors >= 6) {
+              runningRef.current = false;
+              if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+              rafRef.current = null;
+              streamRef.current?.getTracks().forEach((track) => track.stop());
+              streamRef.current = null;
+              const overlay = overlayRef.current;
+              overlay?.getContext("2d")?.clearRect(0, 0, overlay.width, overlay.height);
+              setDetections([]);
+              setFps(0);
+              setStatus("error");
+              setError(t("edge.inferenceLost"));
+              setNeedsReload(true);
+              return;
+            }
           }
         }
 
@@ -905,6 +940,9 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
     } catch (err) {
       setStatus("error");
       setError(err instanceof Error ? err.message : t("edge.noCamera"));
+      // If ORT's single-init runtime was consumed by this failed attempt, an
+      // in-page retry can't work — offer a reload instead of a dead button.
+      if (edgeEngineNeedsReload()) setNeedsReload(true);
     }
   }, [activeModel, t, drawOverlay, upload, category, lineId, selectedCameraId, refreshCameraList]);
 
@@ -957,6 +995,11 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
             <GlassButton size="sm" variant="danger" onClick={stop}>
               <CircleStop className="h-3.5 w-3.5" aria-hidden />
               {t("edge.stop")}
+            </GlassButton>
+          ) : needsReload ? (
+            <GlassButton size="sm" variant="danger" onClick={() => window.location.reload()}>
+              <RotateCcw className="h-3.5 w-3.5" aria-hidden />
+              {t("edge.reloadPage")}
             </GlassButton>
           ) : (
             <GlassButton
@@ -1083,6 +1126,20 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
                 ))}
               </GlassSelect>
             </div>
+          )}
+
+          {status !== "running" && (
+            <p className="text-xs text-ink-muted">
+              {t("edge.cameraTypesHint")}{" "}
+              <a
+                href="/docs#cameras"
+                target="_blank"
+                rel="noreferrer"
+                className="underline underline-offset-2 hover:text-ink"
+              >
+                {t("edge.cameraTypesLink")}
+              </a>
+            </p>
           )}
 
           <div>

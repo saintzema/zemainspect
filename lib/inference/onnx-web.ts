@@ -226,27 +226,33 @@ async function createSession(modelUrl: string): Promise<InferenceSession> {
    * network this feature exists to survive — the most likely failure gave the
    * least usable message. Both paths now say the same actionable thing.
    */
-  let response: Response;
-  try {
-    response = await fetch(modelUrl, { cache: "force-cache" });
-  } catch (err) {
-    throw new Error(
-      `Could not download the detection model — the connection failed. Check the ` +
-        `network and try again. (${err instanceof Error ? err.message : String(err)})`,
-    );
+  /*
+   * The model is several MB over whatever link the plant has, and a dropped
+   * connection mid-download throws rather than returning a non-ok response.
+   * One transient drop should not brick the whole page, so retry the DOWNLOAD
+   * a few times with backoff. This is safe to retry freely because it happens
+   * BEFORE ORT's single-init runtime is ever touched (unlike session
+   * creation) — nothing here latches the page into an unrecoverable state.
+   */
+  let bytes: Uint8Array | null = null;
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const response = await fetch(modelUrl, { cache: "force-cache" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      bytes = new Uint8Array(await response.arrayBuffer());
+      break;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 400 * 2 ** attempt));
+    }
   }
-  if (!response.ok) {
-    throw new Error(`Could not download the detection model (HTTP ${response.status}).`);
-  }
-
-  let bytes: Uint8Array;
-  try {
-    bytes = new Uint8Array(await response.arrayBuffer());
-  } catch (err) {
-    // The body can still fail partway through, after headers looked fine.
+  if (!bytes) {
     throw new Error(
-      `The detection model download was interrupted. Check the network and try ` +
-        `again. (${err instanceof Error ? err.message : String(err)})`,
+      `Could not download the detection model — the connection failed after several ` +
+        `attempts. Check the network and press Start camera again. (${
+          lastErr instanceof Error ? lastErr.message : String(lastErr)
+        })`,
     );
   }
 
@@ -266,11 +272,16 @@ async function createSession(modelUrl: string): Promise<InferenceSession> {
    * all, so the fallback was always the *only* attempt made — never a
    * second one on an already-spent buffer.
    */
-  const build = (provider: string) =>
-    ort.InferenceSession.create(bytes.slice(), {
+  const build = (provider: string) => {
+    // The instant we touch ORT's single-init WASM runtime. Past this point a
+    // failed attempt genuinely cannot be re-created in this page (see
+    // loadWebSession and the big comment below); before it, a retry is safe.
+    ortInitStarted = true;
+    return ort.InferenceSession.create(bytes.slice(), {
       executionProviders: [provider as never],
       graphOptimizationLevel: "all",
     });
+  };
 
   /*
    * Exactly ONE InferenceSession.create() call per page load. This is a hard
@@ -383,40 +394,53 @@ async function createSession(modelUrl: string): Promise<InferenceSession> {
 }
 
 /**
- * Whether a session build has ever been started in this page.
+ * True once `InferenceSession.create()` has actually been called in this page
+ * (set inside `build()`), i.e. once ORT's per-page WASM singleton has begun
+ * initialising. ORT gives no way to reset that singleton, so once a failed
+ * attempt has consumed it, a page reload is the only clean recovery.
  *
- * Retrying after a failure used to clear `sessionPromise` and call
- * `createSession()` again, which issues another `InferenceSession.create()`
- * and therefore another `initWasm()`. But our timeout only stops *awaiting*
- * the failed attempt — ORT's init may still be running behind it — so the
- * retry collides with it and trips "multiple calls to 'initWasm()' detected",
- * turning a slow first load into a permanently broken one. And clicking Start
- * again after an error is precisely what an operator does.
+ * The distinction is the whole fix for "clicking Start does nothing, and a
+ * refresh doesn't help either":
  *
- * ORT gives no way to reset that singleton, so a reload is genuinely the only
- * clean recovery. Saying so plainly beats a retry that quietly makes things
- * worse.
+ *   - A failure BEFORE this point — the model download dropping on a flaky
+ *     factory link, a blocked .wasm, a fetch error — touched nothing in ORT,
+ *     so clicking Start again can safely retry, and usually succeeds. The old
+ *     code latched a flag before the download even began, so a single network
+ *     blip permanently refused every retry for the life of the tab and told
+ *     the operator the engine had "failed to start" when nothing had started.
+ *
+ *   - A failure AFTER this point leaves `ortInitStarted` true, so the guard
+ *     below asks for a reload rather than a doomed in-page retry.
  */
-let wasmInitAttempted = false;
+let ortInitStarted = false;
+
+/**
+ * Whether the engine is wedged such that only a full page reload can recover
+ * it — ORT's single-init runtime was consumed by an attempt that then failed.
+ * The UI uses this to offer a one-click reload instead of a dead Start button.
+ */
+export function edgeEngineNeedsReload(): boolean {
+  return ortInitStarted && sessionPromise === null;
+}
 
 export function loadWebSession(modelUrl: string): Promise<InferenceSession> {
-  if (!sessionPromise) {
-    if (wasmInitAttempted) {
-      return Promise.reject(
-        new Error(
-          "The detection engine already failed to start in this tab and cannot be " +
-            "restarted without reloading. Refresh the page and press Start camera again.",
-        ),
-      );
-    }
-    wasmInitAttempted = true;
-    sessionPromise = createSession(modelUrl).catch((err) => {
-      // Deliberately NOT clearing wasmInitAttempted: the runtime is
-      // single-init per page, so a second attempt cannot succeed here.
-      sessionPromise = null;
-      throw err;
-    });
+  if (sessionPromise) return sessionPromise;
+  if (ortInitStarted) {
+    return Promise.reject(
+      new Error(
+        "The detection engine already started once and could not finish, and ORT " +
+          "cannot be restarted in the same tab. Reload the page and press Start camera again.",
+      ),
+    );
   }
+  sessionPromise = createSession(modelUrl).catch((err) => {
+    // Clear the promise so a PRE-init failure (ortInitStarted still false) can
+    // be retried by the next Start; a POST-init failure leaves ortInitStarted
+    // true, so the guard above asks for a reload instead of colliding with
+    // ORT's still-running single init.
+    sessionPromise = null;
+    throw err;
+  });
   return sessionPromise;
 }
 
