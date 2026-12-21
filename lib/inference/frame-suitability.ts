@@ -95,7 +95,7 @@ export interface SuitabilityVerdict {
  * so the threshold does not need to be finely tuned — it needs to sit in the
  * empty space between, far from both.
  */
-export const DEFAULT_MAX_COLOURFULNESS = 16;
+export const DEFAULT_MAX_COLOURFULNESS = 20;
 /** Below this the frame is essentially unlit; detections would be noise. */
 export const DEFAULT_MIN_BRIGHTNESS = 18;
 /** A blank wall or a lens cap has almost no luminance variation. */
@@ -344,7 +344,16 @@ export function frameStats(
     : { rowPeriodicity: null, colPeriodicity: null };
 
   return {
-    colourfulness: stdRoot + 0.3 * meanRoot,
+    // The std term is chromatic *variation* (a face/room/packaging scene has
+    // many different colours); the mean term is a uniform colour *cast*. Warm
+    // factory and indoor lighting (tungsten, sodium, warm LED) adds a strong
+    // uniform cast to a perfectly valid grey steel surface, so the cast term
+    // is weighted lightly — enough to still register a solidly coloured object,
+    // but not so much that warm light alone vetoes real steel before the model
+    // ever runs. Rejecting an actual inspection is a worse error here than
+    // occasionally admitting a uniformly-tinted non-steel surface, which the
+    // grid, glare and contrast checks still screen.
+    colourfulness: stdRoot + 0.15 * meanRoot,
     brightness: meanLuma,
     contrast: Math.sqrt(varLuma),
     specularFraction: specularCount / n,
