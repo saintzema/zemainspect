@@ -117,7 +117,7 @@ const MAX_CONFIRM_FRAMES = 5;
 function videoConstraintsFor(deviceId: string): MediaTrackConstraints {
   return deviceId
     ? { deviceId: { exact: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }
-    : { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "environment" };
+    : { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: { ideal: "environment" } };
 }
 
 type Status = "idle" | "loading" | "ready" | "running" | "error";
@@ -151,6 +151,11 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
   // inference loop failed on every frame): the UI swaps Start for a one-click
   // page reload, the only clean recovery ORT allows.
   const [needsReload, setNeedsReload] = useState(false);
+  // A user-facing (selfie) camera is shown mirrored so the operator's motion
+  // matches the screen; a rear / line camera is shown as-is. Read from the
+  // granted track, not the request — the browser may hand back a different
+  // camera than asked for.
+  const [mirrored, setMirrored] = useState(false);
   const [detections, setDetections] = useState<Detection[]>([]);
   const [latency, setLatency] = useState(0);
   const [fps, setFps] = useState(0);
@@ -327,10 +332,14 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
     const offsetX = (rect.width - renderedW) / 2;
     const offsetY = (rect.height - renderedH) / 2;
 
-    const x = (event.clientX - rect.left - offsetX) / renderedW;
+    const rawX = (event.clientX - rect.left - offsetX) / renderedW;
     const y = (event.clientY - rect.top - offsetY) / renderedH;
+    // The preview (and overlay) are CSS-mirrored for a front camera, so a tap
+    // on the visual right is the raw frame's left — flip x back into raw-frame
+    // space, which is what inference crops and the mask is drawn in.
+    const x = mirrored ? 1 - rawX : rawX;
     return { x: Math.min(Math.max(x, 0), 1), y: Math.min(Math.max(y, 0), 1) };
-  }, []);
+  }, [mirrored]);
 
   const onRoiPointerDown = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
@@ -415,10 +424,19 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
     const ctx = canvas.getContext("2d");
     if (!ctx) return null;
 
+    // Mirror the frame and its boxes together when the preview is mirrored, so
+    // the saved picture matches what the operator was actually looking at. The
+    // caption below is drawn after restore, so its text is never flipped.
+    if (mirrored) {
+      ctx.save();
+      ctx.translate(width, 0);
+      ctx.scale(-1, 1);
+    }
     ctx.drawImage(video, 0, 0, width, height);
     // The overlay canvas is already at native frame resolution, so this lands
     // pixel-for-pixel over the frame with no rescaling.
     if (overlay && overlay.width > 0) ctx.drawImage(overlay, 0, 0, width, height);
+    if (mirrored) ctx.restore();
 
     ctx.fillStyle = "#0b1220";
     ctx.fillRect(0, height, width, captionHeight);
@@ -446,7 +464,7 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
     ctx.fillText(meta, Math.max(0, width - metaWidth - fontSize * 0.6), height + captionHeight / 2);
 
     return canvas.toDataURL("image/png");
-  }, [t, language, detections, unsuitable, lineId, category]);
+  }, [t, language, detections, unsuitable, lineId, category, mirrored]);
 
   const [snapshotState, setSnapshotState] = useState<
     { kind: "idle" } | { kind: "saving" } | { kind: "saved"; url: string | null } | { kind: "error"; message: string }
@@ -539,6 +557,11 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
    * a picked device that is busy or has just been unplugged must not cost
    * the operator the camera they already had running.
    */
+  const applyMirrorFromStream = useCallback((stream: MediaStream) => {
+    const facing = stream.getVideoTracks()[0]?.getSettings().facingMode;
+    setMirrored(facing === "user");
+  }, []);
+
   const switchCamera = useCallback(
     async (deviceId: string) => {
       setSelectedCameraId(deviceId);
@@ -551,6 +574,7 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
         });
         streamRef.current?.getTracks().forEach((track) => track.stop());
         streamRef.current = nextStream;
+        applyMirrorFromStream(nextStream);
         if (videoRef.current) {
           videoRef.current.srcObject = nextStream;
           await videoRef.current.play();
@@ -564,7 +588,7 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
         setError(err instanceof Error ? err.message : t("edge.cameraSwitchFailed"));
       }
     },
-    [refreshCameraList, t],
+    [applyMirrorFromStream, refreshCameraList, t],
   );
 
   const drawOverlay = useCallback(
@@ -750,6 +774,7 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
       const stream = cameraResult.value;
       sessionRef.current = sessionResult.value;
       streamRef.current = stream;
+      applyMirrorFromStream(stream);
 
       const video = videoRef.current;
       if (!video) throw new Error("Video element unavailable");
@@ -980,7 +1005,7 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
       // in-page retry can't work — offer a reload instead of a dead button.
       if (edgeEngineNeedsReload()) setNeedsReload(true);
     }
-  }, [activeModel, t, language, drawOverlay, upload, category, lineId, selectedCameraId, refreshCameraList]);
+  }, [activeModel, t, language, drawOverlay, upload, category, lineId, selectedCameraId, refreshCameraList, applyMirrorFromStream]);
 
   if (!modelUrl) {
     return (
@@ -1074,6 +1099,7 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
             ref={videoRef}
             playsInline
             muted
+            style={mirrored ? { transform: "scaleX(-1)" } : undefined}
             className={cn(
               "w-full object-contain",
               isFullscreen ? "h-dvh max-h-none" : "aspect-video",
@@ -1081,6 +1107,7 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
           />
           <canvas
             ref={overlayRef}
+            style={mirrored ? { transform: "scaleX(-1)" } : undefined}
             className="pointer-events-none absolute inset-0 h-full w-full object-contain"
           />
           <div className="absolute right-2 bottom-2 flex items-center gap-1.5">
