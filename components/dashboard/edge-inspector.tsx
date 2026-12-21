@@ -832,6 +832,7 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
             drawOverlay(confirmed, video.videoWidth, video.videoHeight);
 
             const failingNow = confirmed.length > 0;
+            const risingEdge = failingNow && !wasFailingRef.current;
             const now = Date.now();
             if (failingNow) {
               if (soundEnabledRef.current && now - lastAlertRef.current > ALERT_COOLDOWN_MS) {
@@ -851,9 +852,15 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
               windowStart = performance.now();
             }
 
-            if (upload && Date.now() - lastUploadRef.current > UPLOAD_THROTTLE_MS) {
+            // Capture the annotated frame on the rising edge of a defect — so
+            // every new FAIL is stored with its boxes drawn on, even if the
+            // throttle would otherwise skip that exact frame — and at the
+            // normal throttle the rest of the time. Captured from the video
+            // (full frame), not the ROI work canvas, so the boxes (which are
+            // in full-frame coordinates) always line up on the saved image.
+            if (upload && (risingEdge || Date.now() - lastUploadRef.current > UPLOAD_THROTTLE_MS)) {
               lastUploadRef.current = Date.now();
-              void postResult(confirmed, result.processingTimeMs, work);
+              void postResult(confirmed, result.processingTimeMs, video, video.videoWidth, video.videoHeight);
             }
           } catch (err) {
             console.error("Edge inference failed:", err);
@@ -907,16 +914,45 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
       const postResult = async (
         dets: Detection[],
         ms: number,
-        work: HTMLCanvasElement,
+        frameSource: CanvasImageSource,
+        sourceWidth: number,
+        sourceHeight: number,
       ) => {
-        // A small thumbnail only — the full frame stays inside the plant.
+        // A small thumbnail only — the full frame stays inside the plant. On a
+        // FAIL the confirmed defect boxes are drawn onto it, so the stored
+        // image shows WHERE the defect was, letting QA match it to the part on
+        // the line later from the dashboard.
         let thumbnail: string | undefined;
         try {
           const thumb = document.createElement("canvas");
-          thumb.width = 192;
-          thumb.height = 108;
-          thumb.getContext("2d")?.drawImage(work, 0, 0, thumb.width, thumb.height);
-          thumbnail = thumb.toDataURL("image/jpeg", 0.6);
+          thumb.width = 480;
+          thumb.height = 270;
+          const tctx = thumb.getContext("2d");
+          if (tctx) {
+            tctx.drawImage(frameSource, 0, 0, thumb.width, thumb.height);
+            if (dets.length > 0 && sourceWidth > 0 && sourceHeight > 0) {
+              const sx = thumb.width / sourceWidth;
+              const sy = thumb.height / sourceHeight;
+              tctx.lineWidth = 2;
+              tctx.strokeStyle = "#ef4444";
+              tctx.font = "600 12px system-ui, sans-serif";
+              tctx.textBaseline = "top";
+              for (const det of dets) {
+                const [x, y, w, h] = det.bbox;
+                const bx = x * sx;
+                const by = y * sy;
+                tctx.strokeRect(bx, by, w * sx, h * sy);
+                const label = `${labelFor(det.type, language)} ${Math.round(det.confidence * 100)}%`;
+                const lw = tctx.measureText(label).width + 6;
+                const ly = Math.max(0, by - 15);
+                tctx.fillStyle = "#ef4444";
+                tctx.fillRect(bx, ly, lw, 15);
+                tctx.fillStyle = "#fff";
+                tctx.fillText(label, bx + 3, ly + 2);
+              }
+            }
+            thumbnail = thumb.toDataURL("image/jpeg", 0.7);
+          }
         } catch {
           thumbnail = undefined;
         }
@@ -944,7 +980,7 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
       // in-page retry can't work — offer a reload instead of a dead button.
       if (edgeEngineNeedsReload()) setNeedsReload(true);
     }
-  }, [activeModel, t, drawOverlay, upload, category, lineId, selectedCameraId, refreshCameraList]);
+  }, [activeModel, t, language, drawOverlay, upload, category, lineId, selectedCameraId, refreshCameraList]);
 
   if (!modelUrl) {
     return (

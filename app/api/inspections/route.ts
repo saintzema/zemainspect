@@ -24,10 +24,16 @@ export async function GET(request: Request) {
   const before = beforeParam ? new Date(beforeParam) : undefined;
   const lineId = url.searchParams.get("lineId") ?? undefined;
   const unreviewed = url.searchParams.get("unreviewed") === "true";
+  const fromParam = url.searchParams.get("from");
+  const toParam = url.searchParams.get("to");
+  const from = fromParam ? new Date(fromParam) : undefined;
+  const to = toParam ? new Date(toParam) : undefined;
 
   const items = await recentInspections(session.user.organizationId!, {
     limit: format === "csv" ? 1000 : limit,
     before: before && !Number.isNaN(before.getTime()) ? before : undefined,
+    from: from && !Number.isNaN(from.getTime()) ? from : undefined,
+    to: to && !Number.isNaN(to.getTime()) ? to : undefined,
     lineId,
     onlyUnreviewedFails: unreviewed,
   });

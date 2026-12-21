@@ -168,23 +168,34 @@ export interface RecentInspectionsFilter {
   lineId?: string;
   /** FAIL rows with reviewedAt still null — the open work queue. */
   onlyUnreviewedFails?: boolean;
+  /** Inclusive lower bound on createdAt — the table's "from" date filter. */
+  from?: Date;
+  /** Inclusive upper bound on createdAt — the table's "to" date filter. */
+  to?: Date;
 }
 
 export async function recentInspections(
   organizationId: string,
   filter: RecentInspectionsFilter = {},
 ): Promise<FeedItem[]> {
-  const { limit = 40, before, lineId, onlyUnreviewedFails } = filter;
+  const { limit = 40, before, from, to, lineId, onlyUnreviewedFails } = filter;
+
+  // `before` is the pagination cursor; `from`/`to` are the user's date-range
+  // filter. They stack on the same column, so build one combined condition.
+  const createdAt: { lt?: Date; gte?: Date; lte?: Date } = {};
+  if (before) createdAt.lt = before;
+  if (from) createdAt.gte = from;
+  if (to) createdAt.lte = to;
 
   const jobs = await prisma.inspectionJob.findMany({
     where: {
       organizationId,
-      ...(before ? { createdAt: { lt: before } } : {}),
+      ...(Object.keys(createdAt).length ? { createdAt } : {}),
       ...(lineId ? { lineId } : {}),
       ...(onlyUnreviewedFails ? { result: "FAIL", reviewedAt: null } : {}),
     },
     orderBy: { createdAt: "desc" },
-    take: Math.min(limit, 100),
+    take: Math.min(limit, 200),
     include: { reviewedBy: { select: { name: true, email: true } } },
   });
 

@@ -197,7 +197,17 @@
     "open": "待处理",
     "markReviewed": "标记为已复核",
     "markUnreviewed": "标记为未复核",
-    "you": "我"
+    "you": "我",
+    "filterFrom": "起始",
+    "filterTo": "结束",
+    "clearDates": "清除日期",
+    "rows": "行数",
+    "details": "检测详情",
+    "noImage": "此次检测未捕获图像",
+    "time": "时间",
+    "model": "模型",
+    "source": "来源",
+    "latency": "处理时间"
   },
   "edge": {
     "title": "边缘检测器",

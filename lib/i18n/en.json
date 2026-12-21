@@ -197,7 +197,17 @@
     "open": "Open",
     "markReviewed": "Mark reviewed",
     "markUnreviewed": "Mark not reviewed",
-    "you": "You"
+    "you": "You",
+    "filterFrom": "From",
+    "filterTo": "To",
+    "clearDates": "Clear dates",
+    "rows": "Rows",
+    "details": "Inspection details",
+    "noImage": "No image captured for this inspection",
+    "time": "Time",
+    "model": "Model",
+    "source": "Source",
+    "latency": "Processing time"
   },
   "edge": {
     "title": "Edge inspector",
