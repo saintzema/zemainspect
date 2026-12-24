@@ -186,6 +186,35 @@ const WEBGPU_CREATE_TIMEOUT_MS = 60_000;
  */
 const WASM_INIT_TIMEOUT_MS = 90_000;
 
+/**
+ * Download a binary as a Uint8Array via XMLHttpRequest rather than fetch.
+ *
+ * iOS Safari fails `fetch()` of a large (this model is 12 MB) binary with a
+ * bare "Load failed" TypeError — reported from a real phone on this app — where
+ * the identical request over XHR succeeds. XHR with responseType "arraybuffer"
+ * is the long-standing iOS workaround, and it also gives a real, bounded
+ * timeout to retry against rather than a fetch that fast-fails with no signal.
+ * It behaves the same on desktop, so it is the single download path for both.
+ */
+function downloadBinary(url: string, timeoutMs: number): Promise<Uint8Array> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("GET", url, true);
+    xhr.responseType = "arraybuffer";
+    xhr.timeout = timeoutMs;
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300 && xhr.response) {
+        resolve(new Uint8Array(xhr.response as ArrayBuffer));
+      } else {
+        reject(new Error(`HTTP ${xhr.status || "network error"}`));
+      }
+    };
+    xhr.onerror = () => reject(new Error("network error"));
+    xhr.ontimeout = () => reject(new Error("timed out"));
+    xhr.send();
+  });
+}
+
 async function createSession(modelUrl: string): Promise<InferenceSession> {
   const ort = await loadOrt();
 
@@ -220,31 +249,22 @@ async function createSession(modelUrl: string): Promise<InferenceSession> {
   ort.env.wasm.proxy = process.env.NEXT_PUBLIC_ORT_PROXY === "true";
 
   /*
-   * A dropped connection mid-download throws rather than returning a non-ok
-   * response, and that raw error ("Failed to fetch", "net::ERR_FAILED")
-   * reached the operator verbatim. On a factory link that drops — the exact
-   * network this feature exists to survive — the most likely failure gave the
-   * least usable message. Both paths now say the same actionable thing.
-   */
-  /*
-   * The model is several MB over whatever link the plant has, and a dropped
-   * connection mid-download throws rather than returning a non-ok response.
-   * One transient drop should not brick the whole page, so retry the DOWNLOAD
-   * a few times with backoff. This is safe to retry freely because it happens
-   * BEFORE ORT's single-init runtime is ever touched (unlike session
-   * creation) — nothing here latches the page into an unrecoverable state.
+   * The model is 12 MB over whatever link the plant (or a phone) has. Download
+   * it via XHR — see downloadBinary for why fetch is unusable on iOS Safari —
+   * with a few retries and backoff so one dropped connection does not brick the
+   * page. Safe to retry freely because it happens BEFORE ORT's single-init
+   * runtime is ever touched (unlike session creation): nothing here latches the
+   * page into an unrecoverable state.
    */
   let bytes: Uint8Array | null = null;
   let lastErr: unknown;
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      const response = await fetch(modelUrl, { cache: "force-cache" });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      bytes = new Uint8Array(await response.arrayBuffer());
+      bytes = await downloadBinary(modelUrl, 120_000);
       break;
     } catch (err) {
       lastErr = err;
-      if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 400 * 2 ** attempt));
+      if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 800 * 2 ** attempt));
     }
   }
   if (!bytes) {
