@@ -268,7 +268,11 @@
     "colourLimitHint": "How colourful a frame may be before it is rejected. Greyscale steel reads near 0; a room or a person reads well above 20.",
     "categoryUnavailable": "No detection model is deployed for “{category}” on this account. The bundled model is trained on steel surfaces only — inspecting another product type needs a model trained on that product.",
     "categoryUnavailableShort": "No model deployed for this category",
-    "noModelSuffix": "no model yet"
+    "noModelSuffix": "no model yet",
+    "serverBadge": "server",
+    "serverModeHint": "Run inference on the server (no model download — slower, best for phones or slow devices).",
+    "serverModeOffer": "This device could not load the in-browser model. You can run inference on the server instead — no download needed.",
+    "useServerMode": "Use server mode"
   },
   "trends": {
     "title": "Defect trends",

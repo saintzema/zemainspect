@@ -268,7 +268,11 @@
     "colourLimitHint": "画面色彩超过此值即被排除。灰度钢材接近 0；房间或人物通常远高于 20。",
     "categoryUnavailable": "本账户尚未部署适用于「{category}」的检测模型。内置模型仅针对钢材表面训练——检测其他产品类型需要使用针对该产品训练的模型。",
     "categoryUnavailableShort": "该类别尚未部署模型",
-    "noModelSuffix": "暂无模型"
+    "noModelSuffix": "暂无模型",
+    "serverBadge": "云端",
+    "serverModeHint": "在服务器上运行推理（无需下载模型——速度较慢，适合手机或低配设备）。",
+    "serverModeOffer": "此设备无法加载浏览器内模型。可改用服务器进行推理，无需下载。",
+    "useServerMode": "使用服务器模式"
   },
   "trends": {
     "title": "缺陷趋势",

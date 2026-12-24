@@ -97,6 +97,9 @@ const SENSITIVITY_STEP = 0.05;
 const PAINT_REST_RATIO = 0.6;
 const MIN_PAINT_REST_MS = 60;
 const MAX_PAINT_REST_MS = 1200;
+// Server mode does a network round trip per frame, so pace it generously
+// rather than hammering the inference endpoint.
+const SERVER_POLL_REST_MS = 900;
 
 const WIDE_KEY = "zemainspect:edge-wide";
 
@@ -156,6 +159,12 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
   // granted track, not the request — the browser may hand back a different
   // camera than asked for.
   const [mirrored, setMirrored] = useState(false);
+  // Server mode uploads each frame to the server for inference instead of
+  // running the model in the browser — the fallback for phones that can't
+  // download/hold the ~37 MB model + runtime. `serverSuggested` turns on the
+  // "try server mode" prompt after an in-browser model load fails.
+  const [serverMode, setServerMode] = useState(false);
+  const [serverSuggested, setServerSuggested] = useState(false);
   const [detections, setDetections] = useState<Detection[]>([]);
   const [latency, setLatency] = useState(0);
   const [fps, setFps] = useState(0);
@@ -714,7 +723,131 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
     if (width > 0 && height > 0) drawOverlay([], width, height);
   }, [roi, draftRoi, status, drawOverlay]);
 
+  /**
+   * Server-mode inference loop: upload each frame to /api/edge/inspect and draw
+   * the detections it returns. No model downloads to the device, so a phone
+   * that cannot run the in-browser model can still inspect. Slower (a round
+   * trip per frame) and the frame leaves the device, so this is the fallback,
+   * not the default.
+   */
+  const startServerMode = useCallback(async () => {
+    setError(null);
+    setNeedsReload(false);
+    setServerSuggested(false);
+    setStatus("loading");
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error(t("edge.notSupported"));
+      const work = workCanvasRef.current ?? (workCanvasRef.current = document.createElement("canvas"));
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: videoConstraintsFor(selectedCameraId),
+        audio: false,
+      });
+      void refreshCameraList();
+      streamRef.current = stream;
+      applyMirrorFromStream(stream);
+      const video = videoRef.current;
+      if (!video) throw new Error("Video element unavailable");
+      video.srcObject = stream;
+      await video.play();
+
+      runningRef.current = true;
+      wasFailingRef.current = false;
+      lastAlertRef.current = 0;
+      setFps(0);
+      setStatus("running");
+
+      const loop = async () => {
+        if (!runningRef.current) return;
+        const v = videoRef.current;
+        if (v && v.videoWidth > 0) {
+          try {
+            work.width = v.videoWidth;
+            work.height = v.videoHeight;
+            work.getContext("2d")?.drawImage(v, 0, 0, work.width, work.height);
+            const blob = await new Promise<Blob | null>((resolve) =>
+              work.toBlob(resolve, "image/jpeg", 0.7),
+            );
+            if (!runningRef.current) return;
+            if (blob) {
+              const form = new FormData();
+              form.append("image", blob, "frame.jpg");
+              if (lineId) form.append("line_id", lineId);
+              form.append("product_category", category);
+              form.append("confidence", String(sensitivityRef.current));
+
+              const res = await fetch("/api/edge/inspect", { method: "POST", body: form });
+              if (!runningRef.current) return;
+
+              if (res.ok) {
+                const data = (await res.json()) as {
+                  defects: Detection[];
+                  processing_time_ms: number;
+                };
+                setUnsuitable(null);
+                setDetections(data.defects);
+                setLatency(data.processing_time_ms);
+                drawOverlay(data.defects, v.videoWidth, v.videoHeight);
+
+                const failingNow = data.defects.length > 0;
+                const now = Date.now();
+                if (failingNow) {
+                  if (soundEnabledRef.current && now - lastAlertRef.current > ALERT_COOLDOWN_MS) {
+                    lastAlertRef.current = now;
+                    playDefectAlert();
+                  }
+                } else if (wasFailingRef.current && soundEnabledRef.current) {
+                  playClearTone();
+                }
+                wasFailingRef.current = failingNow;
+              } else if (res.status === 422) {
+                // Same off-distribution guard as the edge path, server-side.
+                const data = (await res.json().catch(() => ({}))) as {
+                  error?: { reason?: SuitabilityVerdict["reason"] };
+                };
+                setDetections([]);
+                setUnsuitable({
+                  suitable: false,
+                  reason: data.error?.reason ?? "colour",
+                  stats: {
+                    colourfulness: 0,
+                    brightness: 0,
+                    contrast: 0,
+                    specularFraction: 0,
+                    gridRowPeriodicity: null,
+                    gridColPeriodicity: null,
+                  },
+                });
+                drawOverlay([], v.videoWidth, v.videoHeight);
+              } else {
+                const data = (await res.json().catch(() => ({}))) as {
+                  error?: { message?: string };
+                };
+                setError(data.error?.message ?? `Server error ${res.status}`);
+              }
+            }
+          } catch (err) {
+            console.error("Server inference request failed:", err);
+          }
+        }
+        window.setTimeout(() => {
+          if (!runningRef.current) return;
+          rafRef.current = requestAnimationFrame(() => void loop());
+        }, SERVER_POLL_REST_MS);
+      };
+
+      void loop();
+    } catch (err) {
+      setStatus("error");
+      setError(err instanceof Error ? err.message : t("edge.noCamera"));
+    }
+  }, [t, selectedCameraId, refreshCameraList, applyMirrorFromStream, lineId, category, drawOverlay]);
+
   const start = useCallback(async () => {
+    if (serverMode) {
+      void startServerMode();
+      return;
+    }
     if (!activeModel.modelUrl) {
       // Refuse rather than silently inspecting with the wrong weights.
       setStatus("error");
@@ -1004,8 +1137,11 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
       // If ORT's single-init runtime was consumed by this failed attempt, an
       // in-page retry can't work — offer a reload instead of a dead button.
       if (edgeEngineNeedsReload()) setNeedsReload(true);
+      // The in-browser model failed — most useful on a phone that can't hold
+      // it. Offer server mode, which needs no download.
+      setServerSuggested(true);
     }
-  }, [activeModel, t, language, drawOverlay, upload, category, lineId, selectedCameraId, refreshCameraList, applyMirrorFromStream]);
+  }, [activeModel, t, language, drawOverlay, upload, category, lineId, selectedCameraId, refreshCameraList, applyMirrorFromStream, serverMode, startServerMode]);
 
   if (!modelUrl) {
     return (
@@ -1143,7 +1279,7 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
             <>
               <div className="absolute left-2 top-2 flex flex-wrap gap-1.5">
                 <Badge tone="accent">
-                  <Cpu className="h-3 w-3" aria-hidden /> {edgeBackend()}
+                  <Cpu className="h-3 w-3" aria-hidden /> {serverMode ? t("edge.serverBadge") : edgeBackend()}
                 </Badge>
                 <Badge>{t("edge.fps", { value: fps })}</Badge>
                 <Badge>{t("edge.inferenceMs", { value: latency })}</Badge>
@@ -1203,6 +1339,18 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
                 {t("edge.cameraTypesLink")}
               </a>
             </p>
+          )}
+
+          {status !== "running" && (
+            <label className="flex items-start gap-2 text-xs text-ink-muted">
+              <input
+                type="checkbox"
+                checked={serverMode}
+                onChange={(event) => setServerMode(event.target.checked)}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded border-white/30 accent-accent"
+              />
+              <span>{t("edge.serverModeHint")}</span>
+            </label>
           )}
 
           <div>
@@ -1404,6 +1552,22 @@ export function EdgeInspector({ modelUrl }: { modelUrl: string | null }) {
               <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
               {error}
             </p>
+          )}
+
+          {serverSuggested && status !== "running" && (
+            <div className="rounded-xl border border-accent/30 bg-accent/5 p-3 text-xs text-ink-muted">
+              <p className="mb-2">{t("edge.serverModeOffer")}</p>
+              <GlassButton
+                size="sm"
+                onClick={() => {
+                  setServerMode(true);
+                  void startServerMode();
+                }}
+              >
+                <Cpu className="h-3.5 w-3.5" aria-hidden />
+                {t("edge.useServerMode")}
+              </GlassButton>
+            </div>
           )}
         </div>
       </div>
