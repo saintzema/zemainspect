@@ -321,10 +321,21 @@ export function InspectionFeed({
             <ul className="divide-y divide-white/25 dark:divide-white/10">
               {items.map((item) => (
                 <li key={item.id}>
-                  <button
-                    type="button"
+                  {/* A div, not a button: the row holds the mark-reviewed
+                      GlassButton, and a <button> inside a <button> is invalid
+                      HTML (it breaks hydration). role/tabIndex/keydown keep it
+                      operable from the keyboard. */}
+                  <div
+                    role="button"
+                    tabIndex={0}
                     onClick={() => setSelected(item)}
-                    className="flex w-full items-center gap-4 px-5 py-3 text-left transition-colors hover:bg-white/30 dark:hover:bg-white/5"
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        setSelected(item);
+                      }
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-4 px-5 py-3 text-left transition-colors hover:bg-white/30 focus:outline-none focus-visible:bg-white/30 dark:hover:bg-white/5 dark:focus-visible:bg-white/5"
                   >
                     <span
                       className={cn(
@@ -374,7 +385,11 @@ export function InspectionFeed({
                       </div>
 
                       <p className="mt-0.5 truncate text-xs text-ink-muted">
-                        {dateFmt(item.createdAt)}
+                        {/* The server renders this timestamp in UTC and the
+                            browser in the viewer's local time, which is a
+                            deliberate, expected difference — suppress the
+                            hydration warning rather than force one timezone. */}
+                        <span suppressHydrationWarning>{dateFmt(item.createdAt)}</span>
                         {item.lineId ? ` · ${item.lineId}` : ""} · {item.processingTimeMs}ms
                         {item.inferenceSource === "edge" ? " · edge" : ""}
                       </p>
@@ -412,7 +427,7 @@ export function InspectionFeed({
                         )}
                       </GlassButton>
                     )}
-                  </button>
+                  </div>
                 </li>
               ))}
             </ul>
